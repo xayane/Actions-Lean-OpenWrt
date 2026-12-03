@@ -55,8 +55,9 @@ jobs:
         id: cache-hash
         uses: actions/cache@v6
         with:
-          path: .${{ env.REPO_NAME }}-${{ env.REPO_BRANCH }}-commit-hash
-          key: HEAD-${{ steps.get-hash.outputs.commit-hash }}
+          # 两台固件共用同一个 LEDE commit, 若 key 不带机型后缀会互相命中, 后跑的那台 build 被跳过
+          path: .${{ env.REPO_NAME }}-${{ env.REPO_BRANCH }}-GXT-commit-hash
+          key: HEAD-GXT-${{ steps.get-hash.outputs.commit-hash }}
 
       - name: Save New Commit Hash
         if: steps.cache-hash.outputs.cache-hit != 'true'
@@ -539,15 +540,31 @@ jobs:
         fail_on_unmatched_files: true
         files: ${{ env.FIRMWARE }}/*
 
+    # 必须 always(): build 失败/被跳过时 step.tag 没有 status, 旧逻辑会导致清理永不执行。
+    # 只保留最近 5 个 success 的运行(它们都带固件 artifact), 其余全部删除。
     - name: Delete old workflow runs
-      if: steps.tag.outputs.status == 'success'
+      if: always() && !cancelled()
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
-        gh run list --workflow x86_lean_GXT.yml --limit 60 \
-          --json databaseId --jq '.[].databaseId' \
-          | tail -n +3 \
-          | while read -r id; do gh run delete "$id" || true; done
+        # "success" 不足以判断: build 被跳过时 run 也是 success 但没有 artifact。
+        # 逐个查 artifacts 数(只查前若干条, 命中 5 个即停), 只保留真的产出固件的。
+        keep=0
+        # 排除本次运行, 否则会把自己删掉(当前 run 已处于终态, 会被结论筛选命中)
+        SELF=${{ github.run_id }}
+        for id in $(gh run list --workflow x86_lean_GXT.yml --limit 100 \
+                    --json databaseId,conclusion \
+                    --jq '.[] | select(.conclusion == "success") | .databaseId'); do
+          [ "$id" = "$SELF" ] && continue
+          n=$(gh api "repos/${{ github.repository }}/actions/runs/$id/artifacts" \
+              --jq '.total_count' 2>/dev/null || echo 0)
+          if [ "$n" -gt 0 ] && [ "$keep" -lt 5 ]; then
+            keep=$((keep + 1))
+            continue
+          fi
+          gh run delete "$id" --yes 2>/dev/null || true
+        done
+        echo "OK    已清理旧运行记录(保留最近 $keep 个有固件的成功运行)"
 
     - name: Remove old GXT releases
       if: steps.tag.outputs.status == 'success'
